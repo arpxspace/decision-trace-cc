@@ -42,7 +42,7 @@ const start = { cwd: '/w/crm', surface: 'terminal', isInteractive: true } as con
 const command = (args = '') => ({ command: 'decision-trace', args, origin: { kind: 'composer' as const }, presentation: { isFullscreen: true, columns: 160 } })
 
 /** Session s1 with the crm tree, a git repo whose git answers, and a claude that forks. */
-function session(on: On, tree: Tree | null = crm()): World {
+function session(on: On, tree: Tree | null = crm(), opens: Record<string, unknown>[] = []): World {
   const w = new World({ '/home/u/.claude/sessions/41.json': '{"sessionId":"s1","tmux":"work:@1.%5"}' })
   if (tree) {
     w.put(treePath(HOME, 's1'), JSON.stringify(tree))
@@ -63,7 +63,10 @@ function session(on: On, tree: Tree | null = crm()): World {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('tool.register', (_$, e) => ({ value: { tool: `mcp__decision-trace__${e.name}` } }))
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_$, e) => {
+    opens.push(e as Record<string, unknown>)
+    return { value: { isPlaced: true } }
+  })
   on('ui.toast', () => ({ value: undefined }))
   return w
 }
@@ -90,16 +93,20 @@ describe('pane', () => {
     })
   }
 
-  test('the pane is black, edge to edge', async ($, on) => {
-    session(on)
+  test('the pane is transparent, so the terminal background shows through', async ($, on) => {
+    const opens: Record<string, unknown>[] = []
+    session(on, crm(), opens)
     await $.session.start(start)
     await $.command.run(command())
+    expect(opens.length).toBeGreaterThan(0)
+    expect(opens.every(o => o.backgroundColor === 'transparent')).toBe(true)
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
     await ui.resize({ columns: 60, rows: 24, in: 'tree' })
     const root = (await ui.drawn({ in: 'tree' })) as { props: Record<string, unknown> }
-    expect(root.props).toMatchObject({ backgroundColor: '#000000', width: 60, height: 24 })
+    expect(root.props).toMatchObject({ width: 60, height: 24 })
+    expect(root.props.backgroundColor).toBeUndefined()
     const texts = await ui.findAll({ in: 'tree', type: 'Text' })
-    expect(texts.every(t => t.props.backgroundColor === '#000000')).toBe(true)
+    expect(texts.every(t => t.props.backgroundColor === undefined)).toBe(true)
   })
 
   test('a long row wraps, with the tree line carried on beside it', async ($, on) => {

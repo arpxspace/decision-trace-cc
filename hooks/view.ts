@@ -15,7 +15,6 @@ import { charWidth, pickedBy, printable, short, when, width, wrap } from './text
 
 const DETAIL_LINES = 4 // the details panel's height, unless its text needs more
 const HERE_WIDTH = 3 // room for "  ◀" on every row, so the graph does not shift when "you are here" moves
-const BACKGROUND = '#000000' // the pane's body is black, edge to edge
 
 type Style = { color?: string; bold?: boolean; dim?: boolean; underline?: boolean }
 
@@ -626,16 +625,14 @@ function onPointer(v: View, e: ClientPointerEvent): Local | undefined {
 function draw(s: ClientSurface<Local>, line: Line): RenderElement {
   const { Text } = s.elements
   if (line.length === 0) {
-    return Text({ backgroundColor: BACKGROUND, children: ' ' })
+    return Text({ children: ' ' })
   }
   return Text({
     wrap: 'truncate',
-    backgroundColor: BACKGROUND,
     children: line.map(p => {
       // Only the styles a piece has: a Text refuses a color that is not one.
       const { color, bold, dim, underline } = p.style
       return Text({
-        backgroundColor: BACKGROUND,
         ...(color ? { color } : {}),
         ...(bold ? { bold } : {}),
         ...(dim ? { dimColor: true } : {}),
@@ -673,7 +670,6 @@ export default function TreeView(props: ViewProps, s: ClientSurface<Local>): Ren
     flexDirection: 'column',
     width: w,
     height: h,
-    backgroundColor: BACKGROUND,
     children: lines(v).map(l => draw(s, l)),
   })
 }

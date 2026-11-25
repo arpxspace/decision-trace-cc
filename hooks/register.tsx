@@ -220,7 +220,7 @@ async function open($: EngineInterface, session: string | null, focus: boolean):
   await update($, shownAtom, () => (session === null ? null : { session }))
   await update($, overlayAtom, () => null)
   mod.isOpen = true
-  await $.ui.open({ id: PANE, title: 'Decision', ...(focus ? { focus: true as const } : {}) })
+  await $.ui.open({ id: PANE, title: 'Decision', backgroundColor: 'transparent', ...(focus ? { focus: true as const } : {}) })
   await load($, true)
 }
 
@@ -390,7 +390,7 @@ export const register: Register = (on, options) => {
     if (openAtStart) {
       // Unasked, the pane shows once the terminal is wide enough for it.
       mod.isOpen = true
-      void $.ui.open({ id: PANE, title: 'Decision' })
+      void $.ui.open({ id: PANE, title: 'Decision', backgroundColor: 'transparent' })
     }
     return next(e)
   })
