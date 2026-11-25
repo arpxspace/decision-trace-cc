@@ -1,6 +1,6 @@
 {
   "name": "decision-trace",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Every decision you and Claude Code settle on, drawn as a tree beside the chat. Branch from any one to try another path.",
   "author": { "name": "Amir Panahi" },
   "repository": "https://github.com/arpxspace/decision-trace-cc",
