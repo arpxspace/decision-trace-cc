@@ -1,28 +1,30 @@
-// Starts a new Claude session from a decision. The original session, its
-// chat, and its files are never changed.
+// Starts a new Claude session from the end of a round. The original session,
+// its chat, and its files are never changed.
 //
 // prepare works out what a branch would start with, and what is not exact.
 // It changes nothing. create makes it:
 //
 //  1. the code: a git worktree from the checkpoint's snapshot
-//  2. the chat: Claude Code's own fork of the original, cut right after the decision
+//  2. the chat: Claude Code's own fork of the original, cut right after the round
 //  3. the memory: Claude's memory as it was then, in the branch's folder
-//  4. the tree: the tree as it was then, marked as a branch
+//  4. the rounds: the rounds up to that one, marked as a branch
 //  5. a window to run it in: a tmux window when Claude runs in tmux, else a
 //     new tab in the terminal Claude Code runs in, else a command to paste
-import type { Tree, TreeNode } from '../types'
+import type { Round, Trace } from '../types'
 import type { Cut } from './chat'
-import { chatPath, findCut, memoryOf, tmuxSessionOf } from './chat'
+import { chatPath, memoryOf, tmuxSessionOf } from './chat'
 import { git } from './checkpoint'
 import type { IO, Places, RunResult } from './files'
-import { basename, copy, find, join, load, parseTree, save, short } from './files'
+import { basename, copy, find, join, load, save, short } from './files'
+import { branchStart, round } from './rounds'
 import { when } from './text'
-import { decisionCount, node, statement, upTo } from './tree'
+
+export const titleOf = (r: Round) => r.title || r.prompt.split('\n')[0] || `Round ${r.n}`
 
 /** A branch that is ready to be made. */
 export type Plan = {
-  parent: Tree
-  node: TreeNode
+  parent: Trace
+  round: Round
   cut: Cut
   name: string
   /** The new session's id. */
@@ -35,8 +37,7 @@ export type Plan = {
   dir: string
   /** How many memory files it starts with. */
   memory: number
-  /** The branch's starting tree. */
-  tree: Tree
+  trace: Trace
   /** What is not exact, in plain words. */
   warnings: string[]
 }
@@ -55,7 +56,7 @@ export type Made = {
   windowError: string
 }
 
-/** A branch name from a decision: "API framework: FastAPI" becomes "api-framework-fastapi". */
+/** A branch name from a round's title: "Pick the API framework." becomes "pick-the-api-framework". */
 export function slug(s: string): string {
   let out = s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
   if (out.length > 40) {
@@ -85,56 +86,46 @@ function clip(s: string, n: number): string {
   return chars.length > n ? chars.slice(0, n - 1).join('') + '…' : s
 }
 
-/** Where a pick came from in the chat: saved with the checkpoint, or read back from the chat file. */
-export async function cutOf(io: IO, p: Places, session: string, n: TreeNode): Promise<Cut> {
-  const cp = n.checkpoint ?? {}
-  if (cp.cut) {
-    return { uuid: cp.cut, promptNumber: cp.prompt_number ?? 0, prompt: cp.prompt ?? '', before: cp.before ?? '' }
+export function cutOf(r: Round): Cut {
+  const cp = r.checkpoint ?? {}
+  if (!cp.cut) {
+    throw new Error(
+      r.checkpoint
+        ? 'this round came from the session this branch was made from; branch from it there'
+        : 'this round has no checkpoint',
+    )
   }
-  if (!cp.tool_use_id) {
-    throw new Error('not saved: this was logged before checkpoints existed')
-  }
-  const chat = await chatPath(io, p, session)
-  if (!chat) {
-    throw new Error('the chat file is not on this computer')
-  }
-  return findCut(await io.read(chat), cp.tool_use_id)
+  return { uuid: cp.cut, promptNumber: cp.prompt_number ?? r.n, prompt: cp.prompt ?? r.prompt }
 }
 
-/** Works out a branch from node in session (or the start of its id). It changes nothing. */
-export async function prepare(io: IO, p: Places, session: string, id: string, name = ''): Promise<Plan> {
+/** Works out a branch from the end of round n in session (or the start of its id). It changes nothing. */
+export async function prepare(io: IO, p: Places, session: string, n: number, name = ''): Promise<Plan> {
   const sid = await find(io, p, session)
   const parent = await load(io, p, sid)
   if (!parent) {
-    throw new Error(`no tree for session ${short(sid)}`)
+    throw new Error(`no rounds for session ${short(sid)}`)
   }
-  const n = node(parent, id)
-  if (!n || n.hidden) {
-    throw new Error(`there is no node ${id} in session ${short(sid)}`)
+  const r = round(parent, n)
+  if (!r) {
+    throw new Error(`there is no round ${n} in session ${short(sid)}`)
   }
-  if (!n.decision) {
-    throw new Error('the start node is not a decision; branch from a pick')
+  if (!r.ended) {
+    throw new Error(`round ${n} has not ended yet`)
   }
-  if (n.state !== 'picked' && n.state !== 'dropped') {
-    throw new Error(`"${statement(parent, n)}" was never picked, so there is no moment to go back to`)
-  }
-  const cp = n.checkpoint ?? {}
-  if (!cp.tool_use_id && !cp.cut) {
-    throw new Error(`"${statement(parent, n)}" has no checkpoint: it was logged before checkpoints existed`)
-  }
-  const cut = await cutOf(io, p, sid, n)
+  const cut = cutOf(r)
+  const cp = r.checkpoint ?? {}
 
   const plan: Plan = {
     parent,
-    node: n,
+    round: r,
     cut,
-    name: name || slug(statement(parent, n)),
+    name: name || slug(titleOf(r)),
     session: crypto.randomUUID(),
     repo: cp.repo || parent.folder || '',
     worktree: '',
     dir: '',
     memory: 0,
-    tree: parent,
+    trace: parent,
     warnings: [],
   }
   if (cp.commit) {
@@ -155,29 +146,14 @@ export async function prepare(io: IO, p: Places, session: string, id: string, na
     )
   }
 
-  let start: Tree | null = null
-  if (cp.tree) {
-    start = await io.read(cp.tree).then(text => parseTree(cp.tree as string, text), () => null)
-  }
-  if (!start) {
-    start = upTo(parent, n.id)
-    plan.warnings.push('The tree was rebuilt from today\'s, so a decision above this one that changed later shows its later pick.')
-  }
-  start.session_id = plan.session
+  const start = branchStart(parent, n, plan.session)
   start.folder = plan.dir
-  delete start.fixes
-  // A saved cut is a row of the original's chat. The branch's chat is a
-  // copy, so a branch of the branch finds its cut by the tool-use id.
-  for (const m of start.nodes) {
-    delete m.checkpoint?.cut
-  }
   start.branch = {
     name: plan.name,
     from_session: sid,
-    from_node: n.id,
-    from_decision: n.decision,
-    inherited: decisionCount(start),
-    statement: statement(parent, n),
+    from_round: n,
+    inherited: start.rounds.length,
+    statement: titleOf(r),
     cut_message: cut.uuid,
     at: new Date().toISOString(),
     ...(cp.commit ? { commit: cp.commit } : {}),
@@ -185,16 +161,16 @@ export async function prepare(io: IO, p: Places, session: string, id: string, na
     ...(plan.worktree ? { worktree: plan.worktree } : {}),
     ...(cp.commit ? {} : { missing: 'not exact: code' }),
   }
-  plan.tree = start
+  plan.trace = start
   return plan
 }
 
 /** What to show before asking "Create a branch?". */
 export function summary(plan: Plan): string {
   const lines = [
-    `Branch from:  ${statement(plan.parent, plan.node)} · ${when(plan.node.at)}`,
+    `Branch from:  round ${plan.round.n}, ${titleOf(plan.round)} · ${when(plan.round.at)}`,
     `Session:      ${short(plan.parent.session_id)} (${basename(plan.repo)})`,
-    `Chat:         up to your message #${plan.cut.promptNumber}, "${clip(plan.cut.prompt, 60)}"`,
+    `Chat:         up to the end of round ${plan.round.n}, after your message "${clip(plan.cut.prompt, 60)}"`,
   ]
   if (plan.worktree) {
     lines.push(`Code:         as it was then, in ${plan.worktree}`)
@@ -270,7 +246,7 @@ async function include(io: IO, p: Places, repo: string, wt: string): Promise<str
 
 /**
  * Makes the branch's chat with Claude Code's own fork: a new session, cut
- * right after the decision, in the branch's folder. Hooks and MCP servers
+ * right after the round, in the branch's folder. Hooks and MCP servers
  * are off for this one short run, and so are all tools: it only has to say
  * "Branch ready.", and the chat it re-reads may hold text that asks for
  * more. --resume-session-at is a flag Claude Code does not list in its
@@ -279,7 +255,7 @@ async function include(io: IO, p: Places, repo: string, wt: string): Promise<str
 async function fork(io: IO, p: Places, plan: Plan): Promise<void> {
   let note =
     `[decision-trace] This is a branch named ${plan.name}. It continues session ${short(plan.parent.session_id)}` +
-    ` from right after the decision "${statement(plan.parent, plan.node)}". Nothing said after that point is part of this branch.`
+    ` from right after round ${plan.round.n}, "${titleOf(plan.round)}". Nothing said after that point is part of this branch.`
   if (plan.worktree) {
     note +=
       ` The project's files are now in ${plan.worktree}, as they were at that moment. The folder ${plan.repo}` +
@@ -412,7 +388,7 @@ export function shellLine(args: string[], windows: boolean): string {
  */
 export async function create(io: IO, p: Places, plan: Plan, focus: boolean, here = ''): Promise<Made> {
   const made: Made = { pane: '', tab: '', command: '', copied: [], windowError: '' }
-  const cp = plan.node.checkpoint ?? {}
+  const cp = plan.round.checkpoint ?? {}
   if (plan.worktree && cp.repo && cp.commit) {
     try {
       await worktree(io, cp.repo, plan.worktree, cp.commit)
@@ -446,7 +422,7 @@ export async function create(io: IO, p: Places, plan: Plan, focus: boolean, here
     }
   }
 
-  await save(io, p, plan.tree)
+  await save(io, p, plan.trace)
 
   const args = ['claude', '--resume', plan.session, '-n', plan.name]
   if (plan.worktree) {

@@ -1,8 +1,8 @@
-// Trees on disk, and where things are, on each system.
+// Rounds on disk, and where things are, on each system.
 import { describe, expect, test } from 'claude-code/testing'
 
-import { branchesOf, copy, find, join, keepPrivate, list, load, places, remove, terminalOf, treePath, update } from '../hooks/files'
-import { newTree, record } from '../hooks/tree'
+import { branchesOf, copy, find, join, keepPrivate, list, load, places, remove, terminalOf, tracePath, update } from '../hooks/files'
+import { begin, newTrace } from '../hooks/rounds'
 import { fail, HOME, World } from './fake'
 
 const at = '2026-09-29T15:00:00.000Z'
@@ -22,7 +22,7 @@ describe('places', () => {
       claude: 'C:\\Users\\ana\\.claude',
       terminal: '',
     })
-    expect(treePath(p, 's1')).toBe('C:\\Users\\ana\\AppData\\Local\\decision-trace\\s1.json')
+    expect(tracePath(p, 's1')).toBe('C:\\Users\\ana\\AppData\\Local\\decision-trace\\rounds\\s1.json')
     expect(join('/a/', '/b', 'c')).toBe('/a/b/c')
   })
 })
@@ -38,56 +38,68 @@ test('finds the terminal from the variables it sets', () => {
   expect(terminalOf({ TERM_PROGRAM: 'ghostty' })).toBe('')
 })
 
-describe('trees on disk', () => {
+describe('rounds on disk', () => {
   test('update reads fresh, saves, and keeps two changes apart', async () => {
     const w = new World()
-    const add = (topic: string) => update(w.io, HOME, 's1', t => record(t, { topic, options: ['a'], picked: 'a', reason: 'r', by: 'user', at }).tree)
+    const add = (prompt: string) => update(w.io, HOME, 's1', t => begin(t, prompt, at))
     await Promise.all([add('Q1'), add('Q2'), add('Q3')])
     const t = await load(w.io, HOME, 's1')
-    expect(t?.decisions.map(d => d.topic)).toEqual(['Q1', 'Q2', 'Q3'])
-    expect(w.text(treePath(HOME, 's1'))?.endsWith('\n')).toBe(true)
+    expect(t?.rounds.map(r => r.prompt)).toEqual(['Q1', 'Q2', 'Q3'])
+    expect(tracePath(HOME, 's1')).toBe('/home/u/.local/state/decision-trace/rounds/s1.json')
+    expect(w.text(tracePath(HOME, 's1'))?.endsWith('\n')).toBe(true)
   })
 
   test('a failed change saves nothing, and a broken file is left alone', async () => {
     const w = new World()
     await expect(update(w.io, HOME, 's1', () => { throw new Error('no') })).rejects.toThrow('no')
-    expect(w.text(treePath(HOME, 's1'))).toBeUndefined()
-    w.put(treePath(HOME, 's2'), '{not json')
+    expect(w.text(tracePath(HOME, 's1'))).toBeUndefined()
+    w.put(tracePath(HOME, 's2'), '{not json')
     await expect(update(w.io, HOME, 's2', t => t)).rejects.toThrow('s2.json')
-    expect(w.text(treePath(HOME, 's2'))).toBe('{not json')
+    expect(w.text(tracePath(HOME, 's2'))).toBe('{not json')
+  })
+
+  test('a file from a newer decision-trace is refused', async () => {
+    const w = new World()
+    w.put(tracePath(HOME, 's1'), JSON.stringify({ ...newTrace('s1'), version: 99 }))
+    await expect(load(w.io, HOME, 's1')).rejects.toThrow('newer decision-trace')
   })
 
   test('a bad session id never becomes a path', () => {
-    expect(() => treePath(HOME, '../etc/passwd')).toThrow('bad session id')
+    expect(() => tracePath(HOME, '../etc/passwd')).toThrow('bad session id')
   })
 
   test('list is newest first; find takes the start of an id', async () => {
     const w = new World()
     for (const id of ['aaaa1111', 'aaaa2222', 'bbbb3333']) {
-      w.put(treePath(HOME, id), JSON.stringify(newTree(id, at)))
+      w.put(tracePath(HOME, id), JSON.stringify(newTrace(id)))
     }
-    w.put(join(HOME.state, 'notes.txt'), '')
+    w.put(join(HOME.state, 'rounds', 'notes.txt'), '')
     expect((await list(w.io, HOME)).map(t => t.session)).toEqual(['bbbb3333', 'aaaa2222', 'aaaa1111'])
     expect(await find(w.io, HOME, 'bbbb')).toBe('bbbb3333')
     await expect(find(w.io, HOME, 'aaaa')).rejects.toThrow('matches 2 sessions')
-    await expect(find(w.io, HOME, 'cccc')).rejects.toThrow('no tree for session')
+    await expect(find(w.io, HOME, 'cccc')).rejects.toThrow('no rounds for session')
   })
 
-  test('branchesOf finds the sessions that branched from one, by node', async () => {
+  test('branchesOf finds the sessions that branched from one, by round, with the rounds each one added', async () => {
     const w = new World()
-    w.put(treePath(HOME, 'parent'), JSON.stringify(newTree('parent', at)))
-    const branch = (id: string, node: string, made: string) => {
-      const t = record(newTree(id, at), { topic: 'Q', options: ['a'], picked: 'a', reason: 'r', by: 'user', at }).tree
-      t.branch = { name: `try-${id}`, from_session: 'parent', from_node: node, from_decision: 'd1', inherited: 0, statement: 's', cut_message: 'u', at: made }
-      w.put(treePath(HOME, id), JSON.stringify(t))
+    w.put(tracePath(HOME, 'parent'), JSON.stringify(newTrace('parent')))
+    const branch = (id: string, from: number, made: string, added: number) => {
+      let t = begin(newTrace(id), 'inherited', at)
+      for (let i = 0; i < added; i++) {
+        t = begin(t, `new ${i}`, at)
+      }
+      t.branch = { name: `try-${id}`, from_session: 'parent', from_round: from, inherited: 1, statement: 's', cut_message: 'u', at: made }
+      w.put(tracePath(HOME, id), JSON.stringify(t))
     }
-    branch('b2', 'n1', '2026-09-29T16:00:00Z')
-    branch('b1', 'n1', '2026-09-29T15:00:00Z')
+    branch('b2', 3, '2026-09-29T16:00:00Z', 2)
+    branch('b1', 3, '2026-09-29T15:00:00Z', 0)
+    branch('b3', 5, '2026-09-29T17:00:00Z', 1)
     expect(await branchesOf(w.io, HOME, 'parent')).toEqual({
-      n1: [
-        { session: 'b1', name: 'try-b1', decisions: 1 },
-        { session: 'b2', name: 'try-b2', decisions: 1 },
+      '3': [
+        { session: 'b1', name: 'try-b1', rounds: 0 },
+        { session: 'b2', name: 'try-b2', rounds: 2 },
       ],
+      '5': [{ session: 'b3', name: 'try-b3', rounds: 1 }],
     })
   })
 })

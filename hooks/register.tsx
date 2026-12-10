@@ -1,72 +1,47 @@
-// decision-trace: Claude logs the project decisions of a session as a tree,
-// and a pane beside the chat draws it. Every decision is a checkpoint: a
-// branch from it starts a new session with the chat, the code, and Claude's
-// memory as they were.
-//
-// This is the hooks module, the one file that talks to Claude Code through
-// `$`. It gives Claude the two tools and the rules for them, saves each call,
-// and draws the pane. The other files do the work through an IO it hands
-// them: tree.ts (the rules for changing a tree), files.ts (trees on disk),
-// checkpoint.ts, branch.ts, chat.ts, and view.ts (the pane).
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
-import type { Data, Overlay, ViewProps } from '../types'
-import { create, cutOf, prepare, summary as planSummary } from './branch'
-import { answers, chatPath, memoryOf, promptInfo } from './chat'
-import { saveTreeCopy, take } from './checkpoint'
+import type { CallKind, Data, Overlay, PaneState, Round, Trace, ViewProps } from '../types'
+import { create, prepare, summary as planSummary } from './branch'
+import { chatPath, memoryOf, replyOf, replyRowId } from './chat'
+import { take } from './checkpoint'
 import type { IO, Places } from './files'
-import { branchesOf, find, keepPrivate, load as loadTree, places, short, treePath, update as updateTree } from './files'
-import { layout, plain } from './graph'
-import { INSTRUCTIONS, TOOLS } from './rules'
-import { showText, summary } from './show'
-import { pickedBy, printable, when } from './text'
-import type { Call } from './tree'
-import { clean, node, record, ROOT, statement, TreeError } from './tree'
-
-// The names Claude sees are mcp__<plugin>__<tool>. The matchers are
-// patterns, since Claude Code's list of known tools only has these names
-// once the plugin has registered them.
-const RECORD_TOOL = /^mcp__decision-trace__record_decision$/
-const SHOW_TOOL = /^mcp__decision-trace__show_decision_tree$/
+import { branchesOf, find, keepPrivate, load as loadTrace, places, short, tracePath, update as updateTrace } from './files'
+import { JUDGE_SCHEMA, judgePrompt, LIST_SCHEMA, listPrompt, MODEL, TIMEOUT_MS } from './haiku'
+import type { Act, Line, View } from './pane'
+import { blocks, focused, onKey, pressed, resolve } from './pane'
+import type { Outcome } from './rounds'
+import { begin, bind, due, finish, KINDS, locate, parseJudge, parseList, round, settle, start, waiting, within } from './rounds'
+import { printable } from './text'
 
 const PANE = 'decision-trace'
-const CHECK_EVERY = 250 // ms between looks at the tree file's time
-const RELOAD_EVERY = 2000 // ms between full reloads, which find new branches
+const CHECK_EVERY = 250
+const RELOAD_EVERY = 2000
+const PUMP_EVERY = 5000
 
-type BranchAsk = { session: string; node: string; focus: boolean }
+type BranchAsk = { session: string; round: number; focus: boolean }
 
-// What the pane's view posts.
-type Message =
-  | { type: 'source'; node: string }
-  | ({ type: 'branch' } & BranchAsk)
-  | { type: 'create' }
-  | { type: 'close' }
-  | { type: 'open'; session: string; node?: string }
-  | { type: 'own' }
-  | { type: 'quit' }
-  | { type: 'notice'; title: string; body: string[] }
+const NOT_FOUND = "Couldn't find that reply in the chat."
 
-// What the pane draws from. The host keeps these across reloads.
 const shownAtom = atom({ plugin: 'decision-trace', key: 'shown' } as const, null)
-const dataAtom = atom({ plugin: 'decision-trace', key: 'data' } as const, null)
+const dataAtom = atom({ plugin: 'decision-trace', key: 'data' } as const, null, { shape: 'rounds-1' })
 const errorAtom = atom({ plugin: 'decision-trace', key: 'error' } as const, '')
 const overlayAtom = atom({ plugin: 'decision-trace', key: 'overlay' } as const, null)
+const highlightAtom = atom({ plugin: 'decision-trace', key: 'highlight' } as const, null)
+const paneAtom = atom({ plugin: 'decision-trace', key: 'pane' } as const, null)
 
-// What the hooks share. The module's own, so a reload starts it over.
 const mod = {
   places: null as Places | null,
+  session: '',
   isOpen: false,
-  // A branch the person said yes to. Making one takes seconds, so the
-  // session's timer makes it, past the hook that heard the yes.
   toCreate: null as BranchAsk | null,
-  // What the pane loaded last, so the timer reads the tree again only when
-  // its file changed, or now and then to find new branches.
   loaded: { session: '', path: '', mtime: -1, text: '', at: 0 },
   isLoading: false,
-  // Picks waiting for the chat row that answers their record_decision call:
-  // that row is where a branch cuts the chat.
-  cuts: new Map<string, { session: string; node: string }>(),
+  owned: new Map<string, number>(),
+  isPumping: false,
+  kick: false,
+  pumped: { stamp: -1, at: 0 },
+  size: { columns: 72, rows: 30 },
 }
 
 const notice = (title: string, body: string[]): Overlay => ({ kind: 'notice', title, body, hint: 'any key closes this' })
@@ -75,13 +50,6 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 const firstLine = (text: string) => text.split('\n')[0] ?? ''
 
-function failed(text: string): ToolCallResult {
-  return { isError: true, result: text, text }
-}
-
-// ---- the outside world ----
-
-/** The mod's file tools and program runner, for the other files. */
 function io($: EngineInterface): IO {
   return {
     read: path => $.fs.read(path),
@@ -102,7 +70,6 @@ function io($: EngineInterface): IO {
   }
 }
 
-/** Where things are on this computer, worked out once. */
 async function where($: EngineInterface): Promise<Places> {
   mod.places ??= places({
     OS: await $.env.get('OS'),
@@ -121,65 +88,128 @@ async function where($: EngineInterface): Promise<Places> {
   return mod.places
 }
 
-// ---- the tools ----
-
-/** Saves one record_decision call in this session's tree, with a checkpoint for a new pick. */
-async function recordCall($: EngineInterface, input: Omit<Call, 'at'>, toolUseId: string, agentId: string | undefined): Promise<string> {
-  if (clean(input.picked) === '') {
-    // The schema asks for it; this also catches "picked": "".
-    throw new TreeError('picked is needed: only log a decision once one option has won. Do not log options that are only being discussed.')
-  }
+async function change($: EngineInterface, fn: (t: Trace) => Trace | Promise<Trace>): Promise<Trace> {
   const x = io($)
   const p = await where($)
   await keepPrivate(x, p)
+  return updateTrace(x, p, await $.session.id(), fn)
+}
+
+async function endRound($: EngineInterface, turn: string, answer: string): Promise<void> {
+  const x = io($)
+  const p = await where($)
   const session = await $.session.id()
+  const t = await loadTrace(x, p, session)
+  const r = t ? waiting(t, turn) : undefined
+  if (!r) {
+    return
+  }
+  const rows = await $.session.messages({ last: 200 })
+  const said = replyOf(Array.isArray(rows) ? rows : [])
+  const reply = said.text || answer
   const cwd = await $.session.cwd()
+  const chat = await chatPath(x, p, session)
   const at = new Date().toISOString()
-  let said = ''
-  await updateTree(x, p, session, async tree => {
-    tree.folder ||= cwd
-    const { tree: t, result } = record(tree, { ...input, at })
-    const n = node(t, result.picked || undefined)
-    if (n) {
-      // A new pick is a moment to go back to: save the code, the memory,
-      // where it came from in the chat, and the tree.
-      const chat = await chatPath(x, p, session)
-      const cp = await take(x, p, { repo: cwd, memory: chat ? memoryOf(chat) : '', session, node: n.id, toolUseId, at })
-      if (agentId === undefined) {
-        const info = promptInfo(await $.session.messages())
-        Object.assign(cp, { prompt: info.prompt, prompt_number: info.promptNumber, ...(info.before ? { before: info.before } : {}) })
-        if (toolUseId !== '') {
-          mod.cuts.set(toolUseId, { session, node: n.id })
+  const cp = await take(x, p, { repo: cwd, memory: chat ? memoryOf(chat) : '', session, key: `r${r.n}`, cut: said.cut, at })
+  Object.assign(cp, { prompt: r.prompt, prompt_number: r.n })
+  await change($, tr => {
+    const next = finish(tr, r.n, reply, cp)
+    next.folder ||= cwd
+    return next
+  })
+}
+
+async function ask($: EngineInterface, kind: CallKind, r: Round): Promise<Outcome> {
+  const isList = kind === 'list'
+  const res = await $.model.complete({
+    model: MODEL,
+    prompt: isList ? listPrompt(r.prompt, r.reply) : judgePrompt(r.items, r.next ?? ''),
+    schema: isList ? LIST_SCHEMA : JUDGE_SCHEMA,
+    maxTokens: isList ? 4096 : 1024,
+    timeoutMs: TIMEOUT_MS,
+  })
+  if (!res.isAnswered) {
+    return { ok: false, error: res.reason === 'api-error' ? `API error ${res.status}` : res.reason }
+  }
+  try {
+    return isList
+      ? { ok: true, kind: 'list', listed: parseList(res.text) }
+      : { ok: true, kind: 'judge', verdicts: parseJudge(res.text) }
+  } catch (err) {
+    return { ok: false, error: message(err) }
+  }
+}
+
+async function run($: EngineInterface, n: number, kind: CallKind): Promise<void> {
+  const key = `${n}:${kind}`
+  if (mod.owned.has(key)) {
+    return
+  }
+  mod.owned.set(key, 0)
+  let attempt = 0
+  try {
+    let r: Round | undefined
+    await change($, t => {
+      const cur = round(t, n)
+      if (!cur || !due(cur, kind, false, Date.now())) {
+        return t
+      }
+      const s = start(t, n, kind, new Date().toISOString())
+      attempt = s.attempt
+      r = round(s.trace, n)
+      return s.trace
+    })
+    if (attempt === 0 || !r) {
+      return
+    }
+    mod.owned.set(key, attempt)
+    const outcome = await ask($, kind, r)
+    await change($, t => settle(t, n, kind, attempt, outcome, new Date().toISOString()))
+  } catch (err) {
+    await update($, errorAtom, () => firstLine(message(err)))
+  } finally {
+    if (mod.owned.get(key) === attempt) {
+      mod.owned.delete(key)
+    }
+    mod.kick = true
+  }
+}
+
+async function pump($: EngineInterface): Promise<void> {
+  if (mod.isPumping) {
+    return
+  }
+  mod.isPumping = true
+  try {
+    const x = io($)
+    const p = await where($)
+    const session = await $.session.id()
+    const stamp = (await x.stat(tracePath(p, session)))?.mtimeMs ?? 0
+    const now = Date.now()
+    if (!mod.kick && stamp === mod.pumped.stamp && now - mod.pumped.at < PUMP_EVERY) {
+      return
+    }
+    mod.kick = false
+    mod.pumped = { stamp, at: now }
+    const t = await loadTrace(x, p, session)
+    for (const r of t?.rounds ?? []) {
+      for (const kind of KINDS) {
+        if (due(r, kind, mod.owned.has(`${r.n}:${kind}`), now)) {
+          void run($, r.n, kind)
         }
       }
-      n.checkpoint = cp
-      try {
-        // The copy includes this checkpoint, so a branch of a branch can find it.
-        cp.tree = await saveTreeCopy(x, p, session, n.id, t)
-      } catch (err) {
-        cp.missing = [cp.missing, `tree not saved: ${message(err)}`].filter(Boolean).join('; ')
-      }
     }
-    said = summary(t, result)
-    return t
-  })
-  return said
+  } catch (err) {
+    await update($, errorAtom, () => firstLine(message(err)))
+  } finally {
+    mod.isPumping = false
+  }
 }
 
-/** Notes the chat row that answers a decision's call: where a branch from it cuts the chat. */
-async function saveCut($: EngineInterface, session: string, id: string, row: string): Promise<void> {
-  await updateTree(io($), await where($), session, t => {
-    const n = node(t, id)
-    if (n?.checkpoint) {
-      n.checkpoint.cut = row
-    }
-    return t
-  })
+function forView(t: Trace | null): Trace | null {
+  return t ? { ...t, rounds: t.rounds.map(r => ({ ...r, reply: '' })) } : null
 }
 
-// ---- loading the tree for the pane ----
-
-/** Loads the tree the pane shows, when its file changed, when it shows another session, now and then for new branches, or when forced. */
 async function load($: EngineInterface, force = false): Promise<void> {
   if (mod.isLoading) {
     return
@@ -190,7 +220,7 @@ async function load($: EngineInterface, force = false): Promise<void> {
     const p = await where($)
     const shown = await read($, shownAtom)
     const session = shown?.session ?? (await $.session.id())
-    const path = treePath(p, session)
+    const path = tracePath(p, session)
     const now = Date.now()
     const last = mod.loaded
     const isNew = session !== last.session
@@ -198,8 +228,8 @@ async function load($: EngineInterface, force = false): Promise<void> {
     if (!force && !isNew && now - last.at < RELOAD_EVERY && stamp === last.mtime) {
       return
     }
-    const tree = await loadTree(x, p, session)
-    const data: Data = { session, path, tree, branches: tree ? await branchesOf(x, p, session) : {} }
+    const trace = await loadTrace(x, p, session)
+    const data: Data = { session, path, trace: forView(trace), branches: trace ? await branchesOf(x, p, session) : {} }
     const text = JSON.stringify(data)
     mod.loaded = { session, path, mtime: stamp, text, at: now }
     if (isNew || text !== last.text) {
@@ -215,81 +245,39 @@ async function load($: EngineInterface, force = false): Promise<void> {
   }
 }
 
-/** Opens the pane on this session (null) or another one. */
 async function open($: EngineInterface, session: string | null, focus: boolean): Promise<void> {
   await update($, shownAtom, () => (session === null ? null : { session }))
   await update($, overlayAtom, () => null)
   mod.isOpen = true
-  await $.ui.open({ id: PANE, title: 'Decision', backgroundColor: 'transparent', ...(focus ? { focus: true as const } : {}) })
+  await $.ui.open({ id: PANE, title: 'Decisions', backgroundColor: 'transparent', ...(focus ? { focus: true as const } : {}) })
   await load($, true)
 }
 
-// ---- what the pane's keys ask for ----
-
-/** The source screen: who picked it and when, the user's message, what Claude said just before, and what a branch from here would start with. */
-async function source($: EngineInterface, id: string): Promise<Overlay | null> {
-  const data = await read($, dataAtom)
-  const t = data?.tree
-  const n = t ? node(t, id) : undefined
-  if (!data || !t || !n) {
-    return null
-  }
-  if (n.id === ROOT) {
-    return notice('Start', ['The start of the session. Nothing was decided here.'])
-  }
-  if (n.state !== 'picked' && n.state !== 'dropped') {
-    return notice(statement(t, n), ['This option was not picked, so it has no source of its own. The pick of its decision does.'])
-  }
-  const body = [`${pickedBy(n.by)} · ${when(n.at)}`, '']
-  let chatError = ''
-  try {
-    const cut = await cutOf(io($), await where($), data.session, n)
-    body.push(`Your message #${cut.promptNumber}:`, `  ${cut.prompt}`)
-    if (cut.before) {
-      body.push('', 'Claude said just before:', `  ${cut.before}`)
-    }
-  } catch (err) {
-    chatError = message(err)
-    body.push(`The chat: ${chatError}`)
-  }
-  const cp = n.checkpoint ?? {}
-  body.push('', 'What a branch from here starts with:')
-  body.push(chatError ? '  Chat: not available, so no branch can be made from here' : '  Chat: up to right after this decision')
-  body.push(cp.commit ? `  Code: as it was then (${cp.commit.slice(0, 12)})` : '  Code: not available')
-  body.push(cp.memory ? '  Memory: as it was then' : '  Memory: none saved')
-  if (cp.missing) {
-    body.push(`  Missing: ${cp.missing}`)
-  }
-  return { kind: 'source', title: statement(t, n), body, hint: 'q closes · b branches from here', node: n.id }
-}
-
-/** Works out a branch, to ask before making it. */
 async function plan($: EngineInterface, ask: BranchAsk): Promise<Overlay> {
-  if (ask.node === '') {
-    return notice('Pick a decision', ['Put the cursor on a pick to branch from it.'])
+  if (ask.round === 0) {
+    return notice('Pick a round', ['Put the cursor on a round to branch from its end.'])
   }
   try {
-    const p = await prepare(io($), await where($), ask.session, ask.node)
+    const p = await prepare(io($), await where($), ask.session, ask.round)
     return {
       kind: 'confirm',
       title: 'Create a branch?',
       body: planSummary(p).split('\n'),
       hint: 'y creates it · n cancels',
-      plan: { session: ask.session, node: ask.node, focus: ask.focus },
+      plan: { session: ask.session, round: ask.round, focus: ask.focus },
     }
   } catch (err) {
     return notice("Can't branch from here", [message(err)])
   }
 }
 
-/** Makes the branch, then says what was made, or why not. */
 async function makeBranch($: EngineInterface, ask: BranchAsk): Promise<void> {
   let done: Overlay
   try {
     const x = io($)
     const p = await where($)
     await keepPrivate(x, p)
-    const planned = await prepare(x, p, ask.session, ask.node)
+    const planned = await prepare(x, p, ask.session, ask.round)
     const made = await create(x, p, planned, ask.focus, await $.session.id())
     const body = [`Session ${short(planned.session)}`, `Folder: ${planned.dir}`]
     if (made.pane) {
@@ -312,16 +300,41 @@ async function makeBranch($: EngineInterface, ask: BranchAsk): Promise<void> {
   await load($, true)
 }
 
-/** Does what the pane's view asked for. */
-async function handle($: EngineInterface, m: Message): Promise<void> {
-  switch (m.type) {
-    case 'source': {
-      const o = await source($, m.node)
-      if (o) {
-        await update($, overlayAtom, () => o)
-      }
+async function jump($: EngineInterface, n: number, item: number | undefined): Promise<void> {
+  const session = await $.session.id()
+  if (item !== undefined) {
+    const before = await read($, highlightAtom)
+    if (before && before.round === n && before.item === item) {
+      await update($, highlightAtom, () => null)
       return
     }
+  }
+  const t = await loadTrace(io($), await where($), session)
+  const r = t ? round(t, n) : undefined
+  if (!r) {
+    return
+  }
+  const listed = await $.session.messages({ last: 4096 })
+  const id = 'deny' in listed || r.reply === '' ? null : replyRowId(listed, r.prompt, r.reply)
+  if (!id) {
+    await $.ui.toast(NOT_FOUND)
+  } else {
+    const moved = await $.ui.scroll({ to: { requestId: id }, block: 'start' }).catch(err => ({ deny: message(err) }))
+    if ('deny' in moved && moved.deny) {
+      await $.ui.toast(`${NOT_FOUND} ${moved.deny}`)
+    }
+  }
+  const it = item === undefined ? undefined : r.items[item]
+  if (item !== undefined && it) {
+    await update($, highlightAtom, () => ({ session, round: n, item, quote: it.quote, context: it.context ?? [], reply: r.reply }))
+  }
+}
+
+async function handle($: EngineInterface, m: Act): Promise<void> {
+  switch (m.type) {
+    case 'jump':
+      await jump($, m.round, m.item)
+      return
     case 'branch': {
       const o = await plan($, m)
       await update($, overlayAtom, () => o)
@@ -345,9 +358,10 @@ async function handle($: EngineInterface, m: Message): Promise<void> {
       await update($, overlayAtom, () => null)
       return
     case 'open': {
-      const goTo = m.node ? { goTo: { node: m.node, n: Date.now() } } : {}
+      const goTo = m.round !== undefined ? { goTo: { round: m.round, n: Date.now() } } : {}
       await update($, shownAtom, () => ({ session: m.session, ...goTo }))
       await update($, overlayAtom, () => null)
+      await update($, highlightAtom, () => null)
       await load($, true)
       return
     }
@@ -356,6 +370,7 @@ async function handle($: EngineInterface, m: Message): Promise<void> {
       return
     case 'quit':
       mod.isOpen = false
+      await update($, highlightAtom, () => null)
       await $.ui.close({ id: PANE })
       return
     case 'notice':
@@ -364,89 +379,143 @@ async function handle($: EngineInterface, m: Message): Promise<void> {
   }
 }
 
+async function runActs($: EngineInterface, acts: Act[]): Promise<void> {
+  for (const a of acts) {
+    try {
+      await handle($, a)
+    } catch (err) {
+      await update($, overlayAtom, () => notice('Something went wrong', [message(err)]))
+    }
+  }
+}
+
+async function view($: EngineInterface): Promise<View> {
+  const shown = await read($, shownAtom)
+  const props: ViewProps = {
+    data: await read($, dataAtom),
+    isOwn: shown === null,
+    error: await read($, errorAtom),
+    overlay: await read($, overlayAtom),
+    goTo: shown?.goTo ?? null,
+    columns: mod.size.columns,
+    rows: mod.size.rows,
+  }
+  return resolve(props, await read($, paneAtom), mod.size.columns, mod.size.rows)
+}
+
+async function moveTo($: EngineInterface, before: View, next: PaneState): Promise<void> {
+  await update($, paneAtom, () => next)
+  if (next.cur !== before.local.cur && next.cur !== '') {
+    void $.ui.focus({ requestId: PANE, key: next.cur }).catch(() => undefined)
+  }
+}
+
+type Span = { start: number; end: number }
+
+function merged(spans: Span[]): Span[] {
+  return [...spans]
+    .sort((a, b) => a.start - b.start)
+    .reduce<Span[]>((out, s) => {
+      const last = out.at(-1)
+      return last && s.start <= last.end ? [...out.slice(0, -1), { start: last.start, end: Math.max(last.end, s.end) }] : [...out, s]
+    }, [])
+}
+
+function paragraphs(text: string): Span[] {
+  const lines = text.split('\n')
+  const fenced = fencedLines(lines)
+  return lines
+    .reduce<{ out: Span[]; at: number }>(
+      ({ out, at }, line, i) => {
+        const span = { start: at, end: at + line.length }
+        const last = out.at(-1)
+        const blank = line.trim() === '' && !fenced[i]
+        const joins = last && !blank && last.end === at - 1
+        return {
+          out: blank ? out : joins ? [...out.slice(0, -1), { start: last.start, end: span.end }] : [...out, span],
+          at: span.end + 1,
+        }
+      },
+      { out: [], at: 0 },
+    )
+    .out
+}
+
+function fencedLines(lines: string[]): boolean[] {
+  return lines.reduce<{ out: boolean[]; open: boolean }>(
+    ({ out, open }, line) => {
+      const fence = /^\s*```/.test(line)
+      return { out: [...out, open || fence], open: fence ? !open : open }
+    },
+    { out: [], open: false },
+  ).out
+}
+
+
 export const register: Register = (on, options) => {
   const openAtStart = options.openAtStart !== false
 
   on('session.start', async ($, e, next) => {
-    for (const tool of TOOLS) {
-      await $.tool.register(tool)
-    }
+    mod.session = await $.session.id()
     await $.command.register({
       name: 'decision-trace',
-      description: "Show this session's decision tree in a pane, or another session's: /decision-trace <session id>",
+      description: "Show this session's rounds and their decisions in a pane, or another session's: /decision-trace <session id>",
     })
-    // The timer keeps the pane's tree fresh and makes branches, which take
-    // longer than one hook may.
+    mod.kick = true
     $.clock.every(CHECK_EVERY, () => {
       const ask = mod.toCreate
       if (ask) {
         mod.toCreate = null
         void makeBranch($, ask)
       }
+      void pump($)
       if (mod.isOpen) {
         void load($)
       }
     })
     if (openAtStart) {
-      // Unasked, the pane shows once the terminal is wide enough for it.
       mod.isOpen = true
-      void $.ui.open({ id: PANE, title: 'Decision', backgroundColor: 'transparent' })
+      void $.ui.open({ id: PANE, title: 'Decisions', backgroundColor: 'transparent' })
     }
     return next(e)
   })
 
-  // The rules go in the system prompt, so Claude reads them in every session.
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    return { sections: [...composed.sections, { id: 'decision-trace:rules', text: INSTRUCTIONS, scope: 'session' }] }
-  })
-
-  // Keep both tools in Claude's list, not behind ToolSearch.
-  on('tool.describe', { tool: RECORD_TOOL }, async ($, e, next) => ({ ...(await next(e)), isDeferred: false }))
-  on('tool.describe', { tool: SHOW_TOOL }, async ($, e, next) => ({ ...(await next(e)), isDeferred: false }))
-
-  on('tool.call', { tool: RECORD_TOOL }, async ($, e) => {
-    // The rest of e is the call itself, as Claude sent it.
-    const { tool, tool_use_id, consent, agentId, ...call } = e as unknown as Record<string, unknown>
-    try {
-      const id = typeof tool_use_id === 'string' ? tool_use_id : ''
-      const said = await recordCall($, call as Omit<Call, 'at'>, id, typeof agentId === 'string' ? agentId : undefined)
-      if (mod.isOpen) {
-        await load($, true) // the pane shows the new node at once
-      }
-      return { result: said }
-    } catch (err) {
-      return failed(message(err))
+  on('prompt.submit', async ($, e, next) => {
+    const out = await next(e)
+    if (e.isMeta || e.command || 'drop' in out) {
+      return out
     }
-  })
-
-  on('tool.call', { tool: SHOW_TOOL }, async $ => {
     try {
-      const t = await loadTree(io($), await where($), await $.session.id())
-      return { result: t ? showText(t) : 'The tree is empty. No decisions yet.' }
+      await change($, t => begin(t, out.text, new Date().toISOString()))
+      mod.kick = true
     } catch (err) {
-      return failed(message(err))
+      await update($, errorAtom, () => firstLine(message(err)))
     }
+    return out
+  }).catch(($, e, next) => next(e))
+
+  on('turn.start', async ($, e, next) => {
+    const out = await next(e)
+    if (e.agentId === undefined && e.text !== '') {
+      await change($, t => bind(t, e.turnId)).catch(() => undefined)
+    }
+    return out
   })
 
-  // The chat row that answers a record_decision call is where a branch from
-  // its pick cuts the chat. Claude Code says each row's id as it saves it.
-  on('session.append', async ($, e, next) => {
-    const stored = await next(e)
-    if (e.door === 'tool-result' && e.agentId === undefined && mod.cuts.size > 0) {
-      for (const id of answers(e.message.content)) {
-        const waiting = mod.cuts.get(id)
-        if (waiting) {
-          mod.cuts.delete(id)
-          await saveCut($, waiting.session, waiting.node, e.uuid).catch(() => undefined)
-        }
+  on('turn.complete', async ($, e, next) => {
+    const out = await next(e)
+    if (e.agentId === undefined) {
+      try {
+        await endRound($, e.turnId, e.answer)
+        mod.kick = true
+      } catch (err) {
+        await update($, errorAtom, () => firstLine(message(err)))
       }
     }
-    return stored
+    return out
   })
 
-  // /decision-trace opens the pane on this session; /decision-trace <id> on
-  // another one (the start of its id is enough).
+
   on('command.run', { command: 'decision-trace' }, async ($, e) => {
     const arg = (e.args ?? '').trim()
     let session: string | null = null
@@ -458,12 +527,50 @@ export const register: Register = (on, options) => {
       }
     }
     await open($, session, true)
-    return { text: 'Decision tree opened. Click it to use its keys; esc gives them back.' }
+    return { text: 'Decisions opened. Click the pane to use its keys; esc gives them back.' }
   })
 
   on('ui.close', { id: PANE }, async ($, e, next) => {
     mod.isOpen = false
+    await update($, highlightAtom, () => null)
     return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    const lit = await read($, highlightAtom)
+    if (!lit || e.props.isSummary || lit.session !== mod.session || !within(lit.reply, e.props.text)) {
+      return next(e)
+    }
+    const text = e.props.text
+    const spans = merged([lit.quote, ...(lit.context ?? [])].flatMap(q => locate(text, q) ?? []))
+    if (spans.length === 0) {
+      return next(e)
+    }
+    const wordwise = await $.state.get({ plugin: 'wordwise-cc', key: 'drawsReplies' }).catch(() => ({ value: undefined }))
+    if (e.surface === 'terminal' && e.viewport?.isFullscreen === true && wordwise.value === true) {
+      const bright = spans.flatMap(s => text.slice(s.start, s.end).split(/\n\s*\n/)).map(w => w.trim()).filter(w => w !== '')
+      return $.ui.render({ plugin: 'wordwise-cc', component: 'reply', props: { text, isFirstOfReply: e.props.isFirstOfReply, onScreen: e.props.onScreen ?? null, bright } })
+    }
+    const { Box, Text, Markdown } = $.ui.resolve(e)
+    const parts = paragraphs(text)
+    const body = (
+      <Box flexDirection="column" flexGrow={1}>
+        {parts.flatMap((p, k) => [
+          ...(k > 0 ? [<Text key={`g${k}`}> </Text>] : []),
+          <Markdown key={`m${k}`} text={text.slice(p.start, p.end)} dimColor={!spans.some(s => s.start < p.end && s.end > p.start)} />,
+        ])}
+      </Box>
+    )
+    return e.props.isFirstOfReply ? (
+      <Box flexDirection="row">
+        <Text>● </Text>
+        {body}
+      </Box>
+    ) : (
+      <Box flexDirection="row" paddingLeft={2}>
+        {body}
+      </Box>
+    )
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -474,13 +581,62 @@ export const register: Register = (on, options) => {
     const columns = e.props.bodyColumns
     const rows = e.props.scroll.bodyRows
     if (e.surface === 'terminal' || e.surface === 'desktop') {
-      const { Client } = $.ui.resolve(e)
-      const props: ViewProps = { data, isOwn: shown === null, error, overlay, goTo: shown?.goTo ?? null, columns, rows }
-      return <Client key="tree" module="./view.ts" props={props} width={columns} height={rows} />
+      mod.size = { columns, rows }
+      const { Box, Button, Text } = $.ui.resolve(e)
+      const props: ViewProps = {
+        data,
+        isOwn: shown === null,
+        error,
+        overlay,
+        goTo: shown?.goTo ?? null,
+        columns,
+        rows,
+      }
+      const v = resolve(props, await read($, paneAtom), columns, rows)
+      const draw = (line: Line, key: string) => (
+        <Text key={key} wrap="truncate">
+          {line.length === 0
+            ? ' '
+            : line.map((p, k) => (
+                <Text
+                  key={`${key}.${k}`}
+                  {...(p.style.color ? { color: p.style.color } : {})}
+                  {...(p.style.bold ? { bold: true } : {})}
+                  {...(p.style.dim ? { dimColor: true } : {})}
+                  {...(p.style.underline ? { underline: true } : {})}
+                >
+                  {printable(p.text)}
+                </Text>
+              ))}
+        </Text>
+      )
+      return (
+        <Box flexDirection="column" width={columns} height={rows}>
+          {blocks(v).map((b, k) =>
+            'press' in b ? (
+              <Button
+                key={b.press}
+                plain
+                {...(b.press === v.local.cur ? { autoFocus: true as const } : {})}
+                onPress={async () => {
+                  const now = await view($)
+                  const { local, acts } = pressed(now, b.press)
+                  await update($, paneAtom, () => local)
+                  await runActs($, acts)
+                }}
+              >
+                <Box flexDirection="column">{b.lines.map((l, j) => draw(l, `${b.press}.${j}`))}</Box>
+              </Button>
+            ) : (
+              draw(b.line, `l${k}`)
+            ),
+          )}
+        </Box>
+      )
     }
-    // A surface with no Client: the graph as plain text.
     const { Box, Text } = $.ui.resolve(e)
-    const text = data?.tree ? plain(layout(data.tree, undefined, data.branches)) : 'No decisions yet.'
+    const text =
+      data?.trace?.rounds.map(r => `${r.n}. ${r.title || r.prompt.split('\n')[0]}`).join('\n') || 'No rounds yet.'
     return (
       <Box flexDirection="column">
         <Text>{printable(error || text)}</Text>
@@ -488,12 +644,31 @@ export const register: Register = (on, options) => {
     )
   })
 
-  on('ui.message', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    try {
-      await handle($, e.data as Message)
-    } catch (err) {
-      await update($, overlayAtom, () => notice('Something went wrong', [message(err)]))
+  on('ui.key', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if (e.ctrl || e.meta) {
+      return next(e)
     }
+    const before = await view($)
+    const { local, acts, taken } = onKey(before, e.key)
+    if (!taken) {
+      if (local !== before.local) {
+        await update($, paneAtom, () => local)
+      }
+      return next(e)
+    }
+    await moveTo($, before, local)
+    void runActs($, acts)
     return {}
+  })
+
+  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if (e.element) {
+      const now = await view($)
+      const local = focused(now, e.element)
+      if (local.cur !== now.local.cur) {
+        await update($, paneAtom, () => local)
+      }
+    }
+    return next(e)
   })
 }

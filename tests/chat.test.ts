@@ -1,102 +1,78 @@
-// What a branch needs from the chat: where to cut it, and the user's
-// message a decision came after.
 import type { SessionMessage } from 'claude-code'
 import { describe, expect, test } from 'claude-code/testing'
 
-import { chatPath, findCut, memoryOf, promptInfo, tmuxSessionOf } from '../hooks/chat'
+import { chatPath, drawnId, memoryOf, replyOf, replyRowId, tmuxSessionOf } from '../hooks/chat'
 import { HOME, World } from './fake'
 
-/** A chat file shaped like a real one: every row points at the one before it. */
-class Chat {
-  lines: string[] = []
-  last: string | null = null
-  n = 0
+const m = (role: 'user' | 'assistant', text: string, extra: Partial<SessionMessage> = {}): SessionMessage => ({ role, text, toolUses: [], ...extra })
 
-  add(type: string, fields: Record<string, unknown> = {}): string {
-    this.n++
-    const uuid = `u${String(this.n).padStart(2, '0')}`
-    this.lines.push(JSON.stringify({ type, uuid, parentUuid: this.last, isSidechain: false, ...fields }))
-    this.last = uuid
-    return uuid
-  }
-
-  prompt = (text: string) => this.add('user', { message: { content: text } })
-  text = (text: string) => this.add('assistant', { message: { content: [{ type: 'text', text }] } })
-  think = () => this.add('assistant', { message: { content: [{ type: 'thinking', thinking: 'hmm' }] } })
-  call = (id: string) => this.add('assistant', { message: { content: [{ type: 'tool_use', id, name: 'mcp__decision-trace__record_decision' }] } })
-  result = (id: string) => this.add('user', { message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'Saved as d1.' }] } })
-  toString = () => this.lines.join('\n') + '\n'
-}
-
-/** "Build an API", "Use FastAPI", Yes; then later Redis. */
-function example() {
-  const c = new Chat()
-  c.add('user', { isMeta: true, message: { content: '<system-reminder>SessionStart hook</system-reminder>' } })
-  c.prompt('Build an API')
-  c.add('attachment')
-  c.think()
-  c.text('FastAPI or Flask? I would pick FastAPI.')
-  c.prompt('Yes')
-  c.think()
-  c.call('toolu_A')
-  const cutA = c.result('toolu_A')
-  c.text('Now implementing FastAPI.')
-  c.prompt('Add Redis for caching')
-  c.text('Logging that.')
-  c.call('toolu_B')
-  const cutB = c.result('toolu_B')
-  c.prompt('<command-name>/effort</command-name>')
-  return { c, cutA, cutB }
-}
-
-describe('the cut, read from a chat file', () => {
-  test('cuts after the tool answers the call', () => {
-    const { c, cutA, cutB } = example()
-    // The branch keeps "Yes" and the decision, not what came after. Nothing
-    // was said in that turn before the call, so "before" is the end of the
-    // turn before: the recommendation the user agreed to.
-    expect(findCut(c.toString(), 'toolu_A')).toEqual({
-      uuid: cutA,
-      promptNumber: 2,
-      prompt: 'Yes',
-      before: 'FastAPI or Flask? I would pick FastAPI.',
-    })
-    expect(findCut(c.toString(), 'toolu_B')).toEqual({ uuid: cutB, promptNumber: 3, prompt: 'Add Redis for caching', before: 'Logging that.' })
+describe("a round's reply, from the chat as Claude Code holds it", () => {
+  test("joins Claude's texts after the last typed message, and cuts at its last row", () => {
+    const messages = [
+      m('user', 'Build an API', { uuid: 'u1' }),
+      m('assistant', 'Old reply.', { uuid: 'a1' }),
+      m('user', 'Plan the pane', { uuid: 'u2' }),
+      m('assistant', 'Let me look.', { uuid: 'a2' }),
+      m('user', '', { uuid: 'u3', toolResults: [{ tool_use_id: 't', text: 'ok', isError: false } as never] }),
+      m('assistant', '', { uuid: 'a3' }),
+      m('user', '<system-reminder>a note</system-reminder>', { uuid: 'u4' }),
+      m('assistant', 'Keep the tree, or replace it?', { uuid: 'a4' }),
+    ]
+    expect(replyOf(messages)).toEqual({ text: 'Let me look.\n\nKeep the tree, or replace it?', cut: 'a4' })
   })
 
-  test('says why when it cannot cut', () => {
-    const { c } = example()
-    c.call('toolu_NoResult')
-    c.add('assistant', { isSidechain: true, message: { content: [{ type: 'tool_use', id: 'toolu_Side' }] } })
-    expect(() => findCut(c.toString(), 'toolu_Nope')).toThrow('not in this chat')
-    expect(() => findCut(c.toString(), 'toolu_NoResult')).toThrow('no result in the chat yet')
-    expect(() => findCut(c.toString(), 'toolu_Side')).toThrow('not in this chat')
+  test('a chat with no reply yet gives nothing', () => {
+    expect(replyOf([m('user', 'Plan the pane', { uuid: 'u1' })])).toEqual({ text: '', cut: '' })
+    expect(replyOf([])).toEqual({ text: '', cut: '' })
   })
 
-  test('the summary /compact writes is not a typed message', () => {
-    const c = new Chat()
-    c.prompt('Build an API')
-    c.add('user', { isCompactSummary: true, message: { content: 'This session is being continued.' } })
-    c.call('toolu_A')
-    c.result('toolu_A')
-    expect(findCut(c.toString(), 'toolu_A')).toMatchObject({ prompt: 'Build an API', promptNumber: 1 })
+  test('a row with no id is no cut', () => {
+    expect(replyOf([m('user', 'Hi'), m('assistant', 'Hello.')])).toEqual({ text: 'Hello.', cut: '' })
   })
 })
 
-describe('the chat as Claude Code holds it', () => {
-  const m = (role: 'user' | 'assistant', text: string, extra: Partial<SessionMessage> = {}): SessionMessage => ({ role, text, toolUses: [], ...extra })
+describe('where a reply is drawn in the chat', () => {
+  const messages = [
+    m('user', 'go', { uuid: 'u1' }),
+    m('assistant', 'First probe line.', { uuid: '9981100d-d0ea-4519-bcc5-8702f09d46b6' }),
+    m('user', 'Plan the pane', { uuid: 'u2' }),
+    m('assistant', '', { uuid: 'a2', toolUses: [{ id: 't1' } as never] }),
+    m('user', '', { uuid: 'u3', toolResults: [{ tool_use_id: 't1', text: 'ok', isError: false } as never] }),
+    m('assistant', 'Now a test that pins the layout down.', { uuid: 'aa000001-0000-4000-8000-8702f09d46b6' }),
+    m('assistant', '', { uuid: 'a5', toolUses: [{ id: 't2' } as never] }),
+    m('user', '', { uuid: 'u6', toolResults: [{ tool_use_id: 't2', text: 'ok', isError: false } as never] }),
+    m('assistant', 'Both changes are in.', { uuid: '7e979b8f-4fc1-4e72-860f-8702f09d46b6' }),
+    m('assistant', 'Keep the tree, or replace it?', { uuid: '21d6ea28-c3c7-4a11-b0de-241b7f962982' }),
+    m('user', 'go', { uuid: 'u4' }),
+    m('assistant', 'Second probe line.', { uuid: '3c6a3d1f-c620-4cbd-98f8-4a94d6e94c0c' }),
+  ]
 
-  test("the user's message a decision came after, and what Claude said before", () => {
-    const messages = [
-      m('user', 'Build an API'),
-      m('assistant', 'FastAPI or Flask? I would pick FastAPI.'),
-      m('user', '<command-name>/effort</command-name>'),
-      m('user', 'Yes'),
-      m('user', '', { toolResults: [{ tool_use_id: 't', text: 'ok', isError: false } as never] }),
-      m('assistant', ''),
+  test("finds the start of the final answer, after the last tool call, and zeroes the last part of its id", () => {
+    expect(replyRowId(messages, 'Plan the pane', 'Now a test that pins the layout down.\n\nBoth changes are in.\n\nKeep the tree, or replace it?')).toBe('7e979b8f-4fc1-4e72-860f-000000000000')
+  })
+
+  test('tells two rounds with the same message apart by their reply', () => {
+    expect(replyRowId(messages, 'go', 'Second probe line.')).toBe('3c6a3d1f-c620-4cbd-98f8-000000000000')
+    expect(replyRowId(messages, 'go', 'First probe line.')).toBe('9981100d-d0ea-4519-bcc5-000000000000')
+  })
+
+  test('a reply that is not in the chat gives nothing', () => {
+    expect(replyRowId(messages, 'Plan the pane', 'Something else entirely.')).toBeNull()
+    expect(replyRowId([], 'Plan the pane', 'Both changes are in.')).toBeNull()
+  })
+
+  test('a round that ends on a tool call jumps to the last text in it', () => {
+    const cut = [
+      m('user', 'Run it', { uuid: 'u1' }),
+      m('assistant', 'Running the tests.', { uuid: 'bb000001-0000-4000-8000-8702f09d46b6' }),
+      m('assistant', 'Still running.', { uuid: 'bb000002-0000-4000-8000-8702f09d46b6' }),
+      m('assistant', '', { uuid: 'a3', toolUses: [{ id: 't1' } as never] }),
     ]
-    expect(promptInfo(messages)).toEqual({ promptNumber: 2, prompt: 'Yes', before: 'FastAPI or Flask? I would pick FastAPI.' })
-    expect(promptInfo([...messages.slice(0, 4), m('assistant', 'Logging that.')]).before).toBe('Logging that.')
+    expect(replyRowId(cut, 'Run it', 'Running the tests.\n\nStill running.')).toBe('bb000002-0000-4000-8000-000000000000')
+  })
+
+  test('zeroes only the last part of an id', () => {
+    expect(drawnId('d6142515-6ff1-4035-b5f0-0264d9f7d950')).toBe('d6142515-6ff1-4035-b5f0-000000000000')
   })
 })
 

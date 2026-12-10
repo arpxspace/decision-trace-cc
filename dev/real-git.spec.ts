@@ -10,7 +10,7 @@ import { create, prepare } from '../hooks/branch'
 import { take } from '../hooks/checkpoint'
 import type { IO, Places } from '../hooks/files'
 import { save } from '../hooks/files'
-import { newTree, record } from '../hooks/tree'
+import { begin, bind, finish, newTrace } from '../hooks/rounds'
 
 process.env.GIT_CONFIG_GLOBAL = '/dev/null'
 process.env.GIT_CONFIG_NOSYSTEM = '1'
@@ -74,7 +74,7 @@ test('a checkpoint keeps uncommitted work and touches nothing', async () => {
   await real.write(join(memory, 'MEMORY.md'), '- likes short answers\n')
 
   // From a subfolder, as Claude often works.
-  const cp = await take(real, p, { repo: join(repo, 'src'), memory, session: 's1', node: 'n1', toolUseId: 'toolu_1', at: '' })
+  const cp = await take(real, p, { repo: join(repo, 'src'), memory, session: 's1', key: 'r1', cut: 'row-7', at: '' })
   expect(cp.missing).toBeUndefined()
   expect(cp.repo?.endsWith('crm')).toBe(true)
   expect(git('show', `${cp.commit}:app.txt`)).toBe('v2, not committed')
@@ -91,28 +91,28 @@ test('a checkpoint keeps uncommitted work and touches nothing', async () => {
 test('signing settings and a repo with no commits do not get in the way', async () => {
   const { p, repo, git } = await scratch()
   git('config', 'commit.gpgsign', 'true')
-  expect((await take(real, p, { repo, memory: '', session: 's1', node: 'n1', toolUseId: 't', at: '' })).commit).toBeTruthy()
+  expect((await take(real, p, { repo, memory: '', session: 's1', key: 'r1', cut: 'row-1', at: '' })).commit).toBeTruthy()
 
   const empty = join(p.home, 'empty')
   await mkdir(empty)
   spawnSync('git', ['-C', empty, 'init', '-q'])
   await writeFile(join(empty, 'a.txt'), 'a\n')
-  expect((await take(real, p, { repo: empty, memory: '', session: 's1', node: 'n2', toolUseId: 't', at: '' })).commit).toBeTruthy()
+  expect((await take(real, p, { repo: empty, memory: '', session: 's1', key: 'r2', cut: 'row-2', at: '' })).commit).toBeTruthy()
 
-  const plain = await take(real, p, { repo: p.home, memory: '', session: 's1', node: 'n3', toolUseId: 't', at: '' })
+  const plain = await take(real, p, { repo: p.home, memory: '', session: 's1', key: 'r3', cut: 'row-3', at: '' })
   expect(plain.missing).toBe('code not saved: the folder is not a git repository')
 })
 
 test('a branch gets the code as it was, with old work uncommitted again', async () => {
   const { p, repo, git } = await scratch()
   await writeFile(join(repo, '.worktreeinclude'), '.env\n')
-  let t = newTree('s1', '')
+  let t = newTrace('s1')
   t.folder = repo
-  t = record(t, { topic: 'API framework', options: ['FastAPI'], picked: 'FastAPI', reason: 'r', by: 'both', at: '' }).tree
-  const cp = await take(real, p, { repo, memory: '', session: 's1', node: 'n1', toolUseId: 'toolu_1', at: '' })
-  t.nodes[1]!.checkpoint = { ...cp, cut: 'row-7', prompt: 'Use FastAPI', prompt_number: 1 }
+  t = bind(begin(t, 'Use FastAPI', ''), 'turn-1')
+  const cp = await take(real, p, { repo, memory: '', session: 's1', key: 'r1', cut: 'row-7', at: '' })
+  t = finish(t, 1, 'FastAPI it is.', { ...cp, prompt: 'Use FastAPI', prompt_number: 1 })
   await save(real, p, t)
-  // Later work in the original, after the decision.
+  // Later work in the original, after the round.
   await writeFile(join(repo, 'app.txt'), 'v3, later\n')
 
   // The chat fork and tmux are faked; git and the files are real.
@@ -130,7 +130,7 @@ test('a branch gets the code as it was, with old work uncommitted again', async 
       return real.run(argv, init)
     },
   }
-  const plan = await prepare(io, p, 's1', 'n1')
+  const plan = await prepare(io, p, 's1', 1)
   const made = await create(io, p, plan, false)
   expect(made.copied).toEqual(['.env'])
   expect(await readFile(join(plan.worktree, 'app.txt'), 'utf8')).toBe('v2, not committed\n')

@@ -2,11 +2,11 @@
 // hands in an IO: the mod's own file tools and program runner. Everything
 // here works through it, so tests can fake the outside world.
 //
-// Trees live one file per session, in the state folder:
+// Rounds live one file per session, in the rounds folder of the state folder:
 //   macOS and Linux: ~/.local/state/decision-trace (or $XDG_STATE_HOME/decision-trace)
 //   Windows:         %LOCALAPPDATA%\decision-trace
-import type { Stub, Tree } from '../types'
-import { decisionCount, newTree, VERSION } from './tree'
+import type { Stub, Trace } from '../types'
+import { newTrace, VERSION } from './rounds'
 
 export type RunResult = { exitCode: number; stdout: string; stderr: string }
 
@@ -162,7 +162,7 @@ const madePrivate = new Set<string>()
 
 /**
  * Makes the state folder readable by this user alone, before the first
- * write: trees hold the user's prompts and Claude's reasons, and
+ * write: rounds hold the user's messages and Claude's replies, and
  * checkpoints hold Claude's memory and copied files like .env. On Windows,
  * %LOCALAPPDATA% is already the user's own.
  */
@@ -176,65 +176,55 @@ export async function keepPrivate(io: IO, p: Places): Promise<void> {
   }
 }
 
-// ---- trees on disk ----
+// ---- rounds on disk ----
 
 // Session ids are UUIDs. Anything else could point outside the folder.
 const VALID_ID = /^[A-Za-z0-9_-]{1,128}$/
 
-/** Where a session's tree lives. */
-export function treePath(p: Places, session: string): string {
+export const roundsDir = (p: Places) => join(p.state, 'rounds')
+
+export function tracePath(p: Places, session: string): string {
   if (!VALID_ID.test(session)) {
     throw new Error(`bad session id "${session}"`)
   }
-  return join(p.state, `${session}.json`)
+  return join(roundsDir(p), `${session}.json`)
 }
 
-/** Reads a tree file. A file that cannot be read is an error, never an empty tree. */
-export function parseTree(path: string, text: string): Tree {
-  let t: Tree
+export function parseTrace(path: string, text: string): Trace {
+  let t: Trace
   try {
-    t = JSON.parse(text) as Tree
+    t = JSON.parse(text) as Trace
   } catch (err) {
     throw new Error(`${path}: ${err instanceof Error ? err.message : String(err)}`)
   }
   if (t.version > VERSION) {
     throw new Error(`${path} was written by a newer decision-trace (format ${t.version})`)
   }
-  if (!Array.isArray(t.nodes) || t.nodes.length === 0) {
-    throw new Error(`${path} has no start node`)
-  }
-  // Trees saved before 30 Sep 2026 call the topic "question".
-  for (const d of t.decisions ?? []) {
-    const old = d as typeof d & { question?: string }
-    if (!d.topic && old.question) {
-      d.topic = old.question
-    }
-    delete old.question
+  if (!Array.isArray(t.rounds)) {
+    throw new Error(`${path} has no rounds`)
   }
   return t
 }
 
-/** A session's tree, or null when it has none yet. */
-export async function load(io: IO, p: Places, session: string): Promise<Tree | null> {
-  const path = treePath(p, session)
+export async function load(io: IO, p: Places, session: string): Promise<Trace | null> {
+  const path = tracePath(p, session)
   if (!(await io.stat(path))) {
     return null
   }
-  return parseTree(path, await io.read(path))
+  return parseTrace(path, await io.read(path))
 }
 
-export async function save(io: IO, p: Places, t: Tree): Promise<void> {
-  await io.write(treePath(p, t.session_id), JSON.stringify(t, null, 2) + '\n')
+export async function save(io: IO, p: Places, t: Trace): Promise<void> {
+  await io.write(tracePath(p, t.session_id), JSON.stringify(t, null, 2) + '\n')
 }
 
-// One session's tree is written by that session's mod alone, so a queue
+// One session's rounds file is written by that session's mod alone, so a queue
 // here keeps two changes from wiping out each other.
 const queues = new Map<string, Promise<unknown>>()
 
-/** Changes a session's tree: reads it fresh (or starts it empty), applies fn, and saves what fn returns. */
-export function update(io: IO, p: Places, session: string, fn: (t: Tree) => Promise<Tree> | Tree): Promise<Tree> {
+export function update(io: IO, p: Places, session: string, fn: (t: Trace) => Promise<Trace> | Trace): Promise<Trace> {
   const run = async () => {
-    const t = (await load(io, p, session)) ?? newTree(session, new Date().toISOString())
+    const t = (await load(io, p, session)) ?? newTrace(session)
     const next = await fn(t)
     await save(io, p, next)
     return next
@@ -244,11 +234,10 @@ export function update(io: IO, p: Places, session: string, fn: (t: Tree) => Prom
   return done
 }
 
-/** The saved trees, newest first. */
 export async function list(io: IO, p: Places): Promise<{ session: string; mtimeMs: number }[]> {
   let entries: Entry[]
   try {
-    entries = await io.list(p.state)
+    entries = await io.list(roundsDir(p))
   } catch {
     return []
   }
@@ -258,11 +247,10 @@ export async function list(io: IO, p: Places): Promise<{ session: string; mtimeM
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
 }
 
-/** Turns a session id, or the start of one, into a saved tree's id. */
 export async function find(io: IO, p: Places, prefix: string): Promise<string> {
   const found = (await list(io, p)).filter(t => t.session.startsWith(prefix))
   if (found.length === 0) {
-    throw new Error(prefix === '' ? 'no trees saved yet' : `no tree for session "${prefix}"`)
+    throw new Error(prefix === '' ? 'no sessions saved yet' : `no rounds for session "${prefix}"`)
   }
   if (found.length > 1 && prefix !== '') {
     throw new Error(`"${prefix}" matches ${found.length} sessions; give more of the id`)
@@ -270,28 +258,24 @@ export async function find(io: IO, p: Places, prefix: string): Promise<string> {
   return (found[0] as { session: string }).session
 }
 
-// Every tree's "branch of" note, kept by file time, so finding branches
-// reads only the trees that changed.
-const origins = new Map<string, { mtimeMs: number; from?: string; node?: string; stub?: Stub; at?: string }>()
+const origins = new Map<string, { mtimeMs: number; from?: string; round?: number; stub?: Stub; at?: string }>()
 
-/** The branches made from a session, by the node each came from, oldest first. Trees that cannot be read are skipped. */
 export async function branchesOf(io: IO, p: Places, session: string): Promise<Record<string, Stub[]>> {
-  const found: { node: string; at: string; stub: Stub }[] = []
+  const found: { round: number; at: string; stub: Stub }[] = []
   for (const t of await list(io, p)) {
     let o = origins.get(t.session)
     if (!o || o.mtimeMs !== t.mtimeMs) {
       o = { mtimeMs: t.mtimeMs }
       try {
-        const tree = await load(io, p, t.session)
-        if (tree?.branch) {
-          // Decisions the branch made itself, not the ones it started with.
-          const made = Math.max(decisionCount(tree) - (tree.branch.inherited ?? 0), 0)
+        const trace = await load(io, p, t.session)
+        if (trace?.branch) {
+          const made = Math.max(trace.rounds.length - (trace.branch.inherited ?? 0), 0)
           o = {
             mtimeMs: t.mtimeMs,
-            from: tree.branch.from_session,
-            node: tree.branch.from_node,
-            at: tree.branch.at,
-            stub: { session: tree.session_id, name: tree.branch.name, decisions: made },
+            from: trace.branch.from_session,
+            round: trace.branch.from_round,
+            at: trace.branch.at,
+            stub: { session: trace.session_id, name: trace.branch.name, rounds: made },
           }
         }
       } catch {
@@ -299,14 +283,14 @@ export async function branchesOf(io: IO, p: Places, session: string): Promise<Re
       }
       origins.set(t.session, o)
     }
-    if (o.from === session && o.node && o.stub) {
-      found.push({ node: o.node, at: o.at ?? '', stub: o.stub })
+    if (o.from === session && o.round !== undefined && o.stub) {
+      found.push({ round: o.round, at: o.at ?? '', stub: o.stub })
     }
   }
   found.sort((a, b) => a.at.localeCompare(b.at))
   const out: Record<string, Stub[]> = {}
   for (const f of found) {
-    ;(out[f.node] ??= []).push(f.stub)
+    ;(out[String(f.round)] ??= []).push(f.stub)
   }
   return out
 }

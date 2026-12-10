@@ -1,12 +1,12 @@
-// What a branch needs to start from a decision: a git snapshot of the
-// working folder, a copy of Claude's memory for the project, and a copy of
-// the tree, all as they were when the option was picked.
+// What a branch needs to start from the end of a round: a git snapshot of the
+// working folder and a copy of Claude's memory for the project, both as they
+// were when the round ended.
 //
 // None of this may change the user's work. The snapshot is built in a
 // temporary index and kept under a hidden ref, so the branch, the staging
 // area, the stash, and the log stay exactly as they were. Views of every ref
 // (git log --all) do show it, as "decision-trace checkpoint: …".
-import type { Checkpoint, Tree } from '../types'
+import type { Checkpoint } from '../types'
 import type { IO, Places, RunInit } from './files'
 import { copy, join, remove } from './files'
 
@@ -96,28 +96,28 @@ async function fileCount(io: IO, dir: string): Promise<number> {
 export async function take(
   io: IO,
   p: Places,
-  w: { repo: string; memory: string; session: string; node: string; toolUseId: string; at: string },
+  w: { repo: string; memory: string; session: string; key: string; cut: string; at: string },
 ): Promise<Checkpoint> {
   const cp: Checkpoint = { at: w.at }
   const missing: string[] = []
-  if (w.toolUseId === '') {
-    missing.push('chat position unknown: the call had no tool-use id')
+  if (w.cut === '') {
+    missing.push('chat position unknown: the round had no chat row')
   } else {
-    cp.tool_use_id = w.toolUseId
+    cp.cut = w.cut
   }
 
-  const ref = `${REF_PREFIX}${w.session}/${w.node}`
+  const ref = `${REF_PREFIX}${w.session}/${w.key}`
   try {
-    const s = await snapshot(io, p, w.repo, ref, `decision-trace checkpoint: session ${w.session}, node ${w.node}`)
+    const s = await snapshot(io, p, w.repo, ref, `decision-trace checkpoint: session ${w.session}, ${w.key}`)
     Object.assign(cp, { repo: s.top, commit: s.commit, ref })
   } catch (err) {
     missing.push(`code not saved: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   if (w.memory !== '' && (await fileCount(io, w.memory)) > 0) {
-    const dst = join(p.state, 'checkpoints', w.session, w.node, 'memory')
+    const dst = join(p.state, 'checkpoints', w.session, w.key, 'memory')
     try {
-      await remove(io, p, dst) // a pick made again replaces its old copy
+      await remove(io, p, dst) // a checkpoint taken again replaces its old copy
       await copy(io, p, w.memory, dst)
       cp.memory = dst
     } catch (err) {
@@ -128,11 +128,4 @@ export async function take(
     cp.missing = missing.join('; ')
   }
   return cp
-}
-
-/** Keeps a copy of the whole tree as it is at a checkpoint, so a branch from it starts with the tree as it was then. */
-export async function saveTreeCopy(io: IO, p: Places, session: string, node: string, t: Tree): Promise<string> {
-  const path = join(p.state, 'checkpoints', session, node, 'tree.json')
-  await io.write(path, JSON.stringify(t, null, 2) + '\n')
-  return path
 }

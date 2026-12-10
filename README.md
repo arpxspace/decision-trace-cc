@@ -1,38 +1,46 @@
 # decision-trace
 
-Every decision you and Claude Code settle on, drawn as a tree beside the
-chat. Branch from any one to try another path.
+Each round of your chat with Claude Code, beside the chat, with the
+decisions Claude asked you about in it, and what you said. Click a decision
+to find Claude's words for it in the reply. Branch from the end of any round
+to try another path.
 
 ```
- the chat                                  │ Decision                        ✕
+ the chat                                  │ Decisions                       ✕
                                            │
- > Use PostgreSQL rather than SQLite.      │    ●  Start
-                                           │    │
- ● Got it: PostgreSQL, not SQLite.         │    ├─×  SQLite
-                                           │    ●  Database: PostgreSQL
- > Let's add Redis for caching.            │    │
- ● Redis or no cache? I'd skip it for now. │    ├─×  Redis
-                                           │  › ●  Cache: none  ◀
- > Agreed.                                 │ ──────────────────────────────
-                                           │  Cache: none
-                                           │  Agreed by you and Claude · 16:21
-                                           │  Why: keep the stack small
+ > Let's add a cache.                      │   1 · Look at why search is slow.
+                                           │   2 ▾ Add a cache to the search.
+ ● Redis, or a cache in memory? I'd pick   │       ✓ Use Redis, or a cache in
+   memory. I will also add a test unless   │         memory
+   you say no.                             │         you picked: memory
+                                           │       ✓ Add a test for the cache
+ > memory is fine                          │ › 3 … Haiku is listing this round.
+                                           │ ──────────────────────────────
+ ● Done. Shall I commit it?                │  Round 3 · 16:21
+                                           │  Your message: memory is fine
 ```
 
-decision-trace is a Claude Code plugin. While you talk, Claude logs each
-project-level decision once it is made: the option that won, the options
-that lost, who made the call, and why. A pane beside the chat draws them as
-a git-style tree.
+decision-trace is a Claude Code plugin. A round is one message you type and
+Claude's reply to it. When a reply ends, Haiku reads it and lists the
+decisions the reply asks you to make or proposes to you. Each decision is
+tied to the exact words of the reply that ask for it. When you send your next
+message, Haiku reads that message and marks each decision.
 
-- `●` a pick. The talk went on from here.
-- `×` an option that was talked about and lost.
-- `↺` a pick that was changed later.
-- `◀` you are here.
+- `✓` you said yes. For a choice, the line below says what you picked.
+- `✗` you said no, or you did not answer it.
+- `○` waiting for your next message.
+- `·` a round with no decisions. It is drawn dim.
+- `▸` `▾` a round you can open or close.
+- `…` Haiku is working on this round.
+- `⚠` the Haiku call failed. It tries again by itself.
 
-Every pick is also a checkpoint. Pick an old decision, press `b`, and a new
-Claude session starts from that moment, in its own folder, with the chat,
-the code, and Claude's memory as they were then. The original session is
-never changed.
+A decision that Claude says it will do unless you say no gets `✓` when you
+do not answer it. Any other decision you do not answer gets `✗`.
+
+Every round is also a checkpoint. Put the cursor on a round, press `b`, and
+a new Claude session starts from the end of that round, in its own folder,
+with the chat, the code, and Claude's memory as they were then. The original
+session is never changed.
 
 ## Install
 
@@ -49,14 +57,8 @@ In Claude Code, run:
 Then start a new session. The pane opens by itself once the terminal is at
 least 144 columns wide. Run `/decision-trace` to open it at any width.
 
-Depending on your permission mode, Claude Code may ask before Claude uses the
-two tools. To allow them always, add them to `permissions.allow` in
-`~/.claude/settings.json`:
-
-```json
-"mcp__decision-trace__record_decision",
-"mcp__decision-trace__show_decision_tree"
-```
+Each round costs two short Haiku calls: one to list the decisions, one to
+mark them. See [Privacy](#privacy).
 
 Optional:
 
@@ -68,32 +70,33 @@ Optional:
 
 ## Use it
 
-Talk as you normally do. You don't type anything to log a decision.
+Talk as you normally do. You don't type anything to make a round.
 
 | Command | Does |
 |---------|------|
-| `/decision-trace` | Opens the pane on this session's tree |
-| `/decision-trace <session>` | Opens another session's tree. The start of its id is enough. |
+| `/decision-trace` | Opens the pane on this session's rounds |
+| `/decision-trace <session>` | Opens another session's rounds. The start of its id is enough. |
 
-**Click the tree once** to give it the keys. `esc` gives them back to the
+**Click the pane once** to give it the keys. `esc` gives them back to the
 prompt.
 
 | Key | Does |
 |-----|------|
-| `j` `k` or `↓` `↑` | Move between nodes |
-| click | Put the cursor on a row |
+| `j` `k` or `↓` `↑` | Move between rows |
+| click | On a round: open or close it. On a decision: highlight its words in the chat |
 | `g` `G` | Jump to the top or bottom |
-| `.` | Jump to "you are here" |
-| `space` | Fold or unfold what grows from a node |
-| `enter` | On a pick: where it came from, and what a branch from it would start with. On a branch (`⎇`): open its tree |
-| `b` | Branch from the pick under the cursor. It shows the plan and asks first: `y` makes it, `n` cancels |
+| `.` | Jump to the latest round |
+| `space` | Open or close the round under the cursor |
+| `enter` | On a round: open or close it. On a decision: scroll the chat to the reply, and put a colour behind the words that ask for the decision. Press it again to take the colour away. On a branch (`⎇`): open its rounds |
+| `b` | Branch from the end of the round under the cursor. It shows the plan and asks first: `y` makes it, `n` cancels |
 | `B` | The same, then jump to the new tmux window (a new tab comes to the front by itself) |
-| `p` | In a branch: open the tree it came from |
-| `f` | Back to this session's tree |
+| `p` | In a branch: open the rounds it came from |
+| `f` | Back to this session's rounds |
 | `q` | Close the screen on top, or the pane |
 
-Long text wraps. The details panel at the bottom shows the whole reason for
-the node under the cursor.
+Long titles wrap. The lines at the bottom of the pane say more about the row
+under the cursor: for a decision, its kind and Claude's exact words; for a
+round, your message.
 
 To stop the pane from opening at the start of every session, turn off
 decision-trace's `openAtStart` in `/config`.
@@ -102,27 +105,26 @@ decision-trace's `openAtStart` in `/config`.
 
 Claude Code can load plugins that carry code: a TypeScript module of hooks
 that runs inside Claude Code itself. Claude Code calls these hooks at fixed
-moments, such as when a session starts, when Claude calls a tool, or when a
-row is saved to the chat. A hook can answer the moment, or change what
-happens. decision-trace is one such module, with no program of its own to
-install.
+moments, such as when a session starts, when you send a message, or when a
+turn ends. A hook can answer the moment, or change what happens.
+decision-trace is one such module, with no program of its own to install.
 
 ```
               Claude Code
  ┌───────────────────────────────────────────────────────────┐
  │                                                           │
- │  Claude ── record_decision ──▶ hooks/register.tsx         │
- │                                  │                        │
- │  the chat ── a row is saved ───▶ │  the hooks module      │
- │                                  │  (the one file that    │
- │  the pane ◀── draws ──────────── │   talks to Claude Code)│
- │     │                            │                        │
- │     └── keys ──────────────────▶ │                        │
+ │  you send a message ─────────▶ hooks/register.tsx         │
+ │  Claude's turn ends ─────────▶   │                        │
+ │                                  │  the hooks module      │
+ │  Haiku ◀── list, then mark ───── │  (the one file that    │
+ │                                  │   talks to Claude Code)│
+ │  the pane ◀── draws ──────────── │                        │
+ │  the chat ◀── the highlight ──── │                        │
  └──────────────────────────────────┼────────────────────────┘
                                     │ files and programs, through
                                     │ Claude Code's own tools
                                     ▼
-      the tree file      git          claude -p        tmux
+      the rounds file    git          claude -p        tmux
       (one per session)  (snapshots,  (forks the chat  (opens a
                           worktrees)   for a branch)    branch window)
 ```
@@ -131,57 +133,60 @@ install.
 
 | Moment | What the hook does |
 |--------|--------------------|
-| The session starts | Registers the two tools and `/decision-trace`. Starts a timer that keeps the pane fresh. Opens the pane. |
-| The system prompt is built | Adds the rules for when to log a decision (below) |
-| The tool list is built | Keeps both tools in Claude's list, instead of behind tool search |
-| Claude calls `record_decision` | Checks the call, changes the tree, and saves it. A new pick also gets a checkpoint. It answers Claude in one line: `Saved as d1. You are here: PostgreSQL (n1).` |
-| Claude calls `show_decision_tree` | Answers with the tree as text, with ids, for when Claude loses track of them |
-| A chat row is saved | When the row answers a `record_decision` call, saves the row's id with that pick's checkpoint. A branch cuts the chat there. |
-| The pane is drawn | Draws the tree with `hooks/view.ts` |
-| A key is pressed in the pane | `hooks/view.ts` moves the cursor itself. For anything that reads or changes files, it asks the hooks module. |
+| The session starts | Registers `/decision-trace`. Starts a timer that keeps the pane fresh and starts the Haiku calls. Opens the pane. |
+| You send a message | Starts a new round. The message is also saved as the next message of the round before, for Haiku to mark that round. A slash command, or a message you did not type, starts no round. |
+| Claude's turn ends | Saves Claude's reply with the round, and takes the round's checkpoint |
+| The timer ticks | Starts the Haiku call a round needs: the list when the round has ended, the marks when your next message has come. A failed call is tried again after 30 seconds. |
+| A reply in the chat is drawn | Remembers the reply's text. When you picked one of its decisions, draws the reply again with a colour behind the decision's words. |
+| The pane is drawn | Draws the rounds with `hooks/view.ts` |
+| A key is pressed in the pane | `hooks/view.ts` moves the cursor and opens rounds itself. For anything that reads or changes files, or scrolls the chat, it asks the hooks module. |
 
 ### What counts as a decision
 
-These rules go in Claude's system prompt in every session:
+Haiku follows these rules when it lists a round's decisions (they are in
+`hooks/haiku.ts`):
 
-- Log a decision only once it is made. Options that are only being discussed
-  are not a decision.
-- Made means one of three things. The user states it (`by: user`). Claude
-  recommends and the user agrees (`by: both`). Or the user leaves it to
-  Claude, and Claude chooses (`by: claude`).
-- A suggestion is not a decision. If Claude suggests Redis and you say "No,
-  use Postgres", Redis shows as rejected (`×`), not as changed (`↺`).
-- Only project-level choices count: a tool, an approach, scope, a design
-  direction. Names, the order of work, and which command to run do not.
-- Log quietly. Claude does not mention the tree unless you ask.
+- A decision counts only if the reply asks you to choose it, asks you to
+  confirm it, or proposes it to you.
+- Each decision comes with the exact words of the reply that ask for it. A
+  decision with no such words is left out.
+- Each decision has a kind: a **choice** names options to pick from; a
+  **default** is something Claude will do unless you say no; any other
+  decision is a **proposal**.
+- Things the reply only states, only tells you, or only puts in code are left
+  out. So are Haiku's own opinions.
 
-Changing a decision ("Actually, use GraphQL") happens in place. The old pick
-is marked `↺`, and what was decided after it stays. When those later
-decisions depended on the old pick, Claude sets them aside instead, in a
-lane of their own.
+The round's title is one short sentence that starts with a verb, like "Plan
+a pane that lists the rounds of a session."
+
+When you send your next message, Haiku reads only that one message, and says
+for each decision: approved, rejected, or not answered. A mark never changes
+after it is set, even if you change your mind in a later message.
 
 ### What is saved, and where
 
 | What | Where |
 |------|-------|
-| One tree per session | macOS and Linux: `~/.local/state/decision-trace/<session>.json` (or `$XDG_STATE_HOME/decision-trace`). Windows: `%LOCALAPPDATA%\decision-trace` |
-| The code at each pick | A git commit of the working folder, uncommitted and new files included. It is kept under a hidden ref, `refs/decision-trace/checkpoints/<session>/<node>`. It is built in a temporary index, so your branch, staging area, stash, and log never change. Files git ignores are left out. |
-| Claude's memory at each pick | A copy of the project's memory folder, in the state folder under `checkpoints/` |
-| The tree at each pick | A copy, so a branch starts with the tree as it was then |
-| Where the pick came from | The message you typed before it, what Claude said just before, and the id of the chat row that answers the call |
+| One rounds file per session | macOS and Linux: `~/.local/state/decision-trace/rounds/<session>.json` (or `$XDG_STATE_HOME/decision-trace/rounds`). Windows: `%LOCALAPPDATA%\decision-trace\rounds` |
+| Each round | Your message, Claude's reply, your next message, the title, the decisions and their marks, and the state of the two Haiku calls |
+| The code at the end of each round | A git commit of the working folder, uncommitted and new files included. It is kept under a hidden ref, `refs/decision-trace/checkpoints/<session>/r<round>`. It is built in a temporary index, so your branch, staging area, stash, and log never change. Files git ignores are left out. |
+| Claude's memory at the end of each round | A copy of the project's memory folder, in the state folder under `checkpoints/` |
+| Where the round ends in the chat | The id of the last chat row of Claude's reply. A branch cuts the chat there. |
 
 ### Privacy
 
-- **What leaves your computer.** decision-trace makes no network calls of
-  its own. The one exception is making a branch: the fork step resumes the
-  chat with `claude -p`, which sends the chat, up to the decision, to
+- **What leaves your computer.** Each round sends two Haiku calls to
+  Anthropic. The first holds your message and Claude's whole reply. The
+  second holds the round's decisions, Claude's words for them, and your next
+  message. Making a branch sends one more: the fork step resumes the chat with
+  `claude -p`, which sends the chat, up to the end of the round, to
   Anthropic, as any resumed session does. It is one short Haiku reply.
 - **Who can read the files.** On macOS and Linux, the state folder is made
   readable by you alone (`chmod 700`) before anything is written to it. On
   Windows, `%LOCALAPPDATA%` is already your own.
-- **Your prompts are kept.** A tree saves the message you typed before each
-  decision, and what Claude said just before it. They stay in the tree file
-  after you delete the chat from Claude Code.
+- **Your messages and Claude's replies are kept.** A rounds file saves each
+  message you typed and each reply in full. They stay in the rounds file after
+  you delete the chat from Claude Code.
 - **Snapshots keep files git does not ignore, untracked ones included.** If
   you never added a secret file (like `.env`) to `.gitignore`, a snapshot
   saves a copy of it in `.git`, and the copy stays after you delete the
@@ -190,7 +195,7 @@ lane of their own.
 - **Branches copy what `.worktreeinclude` names**, like `.env`, into the
   branch's folder in the state folder.
 
-To remove everything decision-trace saved for a repo, and then the trees,
+To remove everything decision-trace saved for a repo, and then the rounds,
 checkpoints, and branch folders (macOS and Linux):
 
 ```sh
@@ -202,39 +207,40 @@ rm -rf ~/.local/state/decision-trace
 ### Making a branch
 
 ```
- b on a pick ─▶ the plan, and "Create a branch?" ─▶ y
-                                                   │
+ b on a round ─▶ the plan, and "Create a branch?" ─▶ y
+                                                    │
    1. the code     git worktree from the snapshot, in the state folder's
                    worktrees/<project>/<name>. Uncommitted work comes back
                    as uncommitted. Files your .worktreeinclude names
                    (like .env) are copied in.
    2. the chat     claude -p --resume <session> --fork-session
                    --resume-session-at <row>: a new session, cut right after
-                   the decision. One short reply from Haiku, with no tools
-                   and no hooks.
+                   Claude's reply in that round. One short reply from Haiku,
+                   with no tools and no hooks.
    3. the memory   the saved copy, in the new folder's own memory folder
-   4. the tree     the tree as it was then, marked "branch of <session>"
+   4. the rounds   the rounds up to that one, marked "branch of <session>".
+                   The last round's marks are open again, for your first
+                   message in the branch.
    5. the window   runs claude --resume <new session>: in a new window of
                    the same tmux session when Claude runs in tmux, else in a
                    new tab of your terminal, else the pane shows the command
 ```
 
-A branch shows up in the original's tree under the pick it came from, as
-`⎇ <name> · <n> decisions`.
+A branch shows up in the original's pane under the round it came from, as
+`⎇ <name> · <n> rounds`.
 
 ### The files
 
 | File | What it is |
 |------|------------|
-| `hooks/register.tsx` | The hooks module: the tools, the pane, `/decision-trace`, and the actions behind the keys |
-| `hooks/tree.ts` | The rules for changing a tree: picks, changes in place, set-aside lanes, and fixes with undo |
-| `hooks/view.ts` | The pane's screen: layout, cursor, folding, wrapping, and the details panel |
-| `hooks/graph.ts` | Lays a tree out as a git-style graph |
-| `hooks/files.ts` | Trees on disk, where things are on each system, and copying any kind of file |
+| `hooks/register.tsx` | The hooks module: the rounds, the Haiku calls, the pane, the highlight in the chat, `/decision-trace`, and the actions behind the keys |
+| `hooks/rounds.ts` | The rules for changing rounds: start, end, the Haiku calls and their retries, marks, a branch's first rounds, and finding a quote in a reply |
+| `hooks/haiku.ts` | What Haiku is asked: the two prompts and the shape of their answers |
+| `hooks/view.ts` | The pane's screen: layout, cursor, opening rounds, wrapping, and the lines at the bottom |
+| `hooks/files.ts` | Rounds on disk, where things are on each system, and copying any kind of file |
 | `hooks/checkpoint.ts` | The git snapshot and the memory copy |
 | `hooks/branch.ts` | Planning and making a branch |
-| `hooks/chat.ts` | Claude Code's chat files: the cut point, and your message before a decision |
-| `hooks/rules.ts`, `hooks/show.ts` | What Claude reads: the rules, the tools, and their answers |
+| `hooks/chat.ts` | Claude Code's chat: a round's reply, and where the chat is cut |
 
 ## Terminals and systems
 
@@ -244,15 +250,15 @@ Code runs in. A few things depend on your setup.
 - **The keys need the fullscreen layout.** There, the pane sits beside the
   chat, and a click gives it the keys. Without the fullscreen layout, the
   pane sits above the prompt, and Claude Code does not pass clicks to it: you
-  can read the tree, but not use its keys. To turn the fullscreen layout on,
-  set `"tui": "fullscreen"` in `~/.claude/settings.json`.
+  can read the rounds, but not use the keys. To turn the fullscreen layout
+  on, set `"tui": "fullscreen"` in `~/.claude/settings.json`.
 - **Inside tmux, turn the mouse on** (`set -g mouse on`). Without it, tmux
   keeps clicks for itself, and the pane never gets the keys.
 - **The pane opens by itself only from 144 columns.** Below that, run
   `/decision-trace`.
-- **Fonts.** The tree uses box-drawing characters (`│ ├─ ╰─`) and symbols
-  (`● × ↺ ◀ ⎇`). Most programming fonts draw them one cell wide. A font that
-  draws them wider breaks the lines of the graph.
+- **Fonts.** The pane uses symbols (`· ▸ ▾ ✓ ✗ ○ … ⚠ ⎇ ›`). Most
+  programming fonts draw them one cell wide. A font that draws them wider
+  moves the text after them.
 - **macOS and Linux** are tested. Windows under WSL works as Linux does.
 - **Windows without WSL** should work, but has not been tested yet. Files are
   copied with `robocopy`, which ships with Windows.
@@ -280,8 +286,18 @@ iTerm2 or Terminal. Say yes, or the tab cannot open.
 
 ## Limits
 
-- Claude can forget to log a decision, or log one that is too small. The
-  rules above keep this rare, but not gone.
+- Haiku can miss a decision, or list one the reply did not really ask. It
+  can also mark a decision wrong.
+- The highlight needs the reply to have been drawn in the chat since the
+  plugin loaded. If it was not (after a resume, for example), the pane asks
+  you to scroll to it. The paragraph with the highlight is
+  drawn as plain text while the highlight is on, so its bold and code marks
+  are gone until you press `enter` again.
+- A turn that Claude starts by itself (after a background task ends, for
+  example) is not a round, so its decisions are not listed.
+- In a branch, the rounds it got from the original session cannot be
+  branched from. Branch from them in the original session.
+- Trees saved by version 0.2 and older are not shown.
 - Claude Code's API for plugins with code is early access, and may change
   between releases.
 - Branching uses Claude Code files and one flag that are not documented: the
@@ -293,8 +309,6 @@ iTerm2 or Terminal. Say yes, or the tab cannot open.
   `git log`, `git status`, `git branch`, and `git push` do not.
 - Checkpoints and branch folders stay until you remove them. There is no
   cleanup command yet; [Privacy](#privacy) shows how to remove them by hand.
-- Keys to fix the tree by hand (pick, rename, delete, undo) are planned. The
-  rules for them are in `hooks/tree.ts`, but no key calls them yet.
 
 ## Develop
 
